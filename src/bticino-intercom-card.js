@@ -39,6 +39,16 @@
  *   auto_mic: true
  *   hang_up_in_background: true
  *   ignore_ssl_warning: false
+ *   # Optional: the look of a glass dashboard - Live and Calls tabs, a round
+ *   # button at rest (no picture until asked), round buttons under the view.
+ *   # Each of its buttons can be left out (all shown by default).
+ *   style: glass
+ *   show_open: true        # the first lock action, as «Open»
+ *   show_talk: true        # «Talk» while watching (watching is silent)
+ *   show_mic: true         # the microphone in a call
+ *   show_reject: true      # «Reject» while it rings
+ *   show_call_home: true   # the call to the house, when call_home is set
+ *   show_history: true     # the Calls tab, with the photo of every call
  *
  * @license MIT
  */
@@ -46,8 +56,12 @@
 import { BticinoCallSession, CALL_STATE } from './shared/webrtc.js';
 import { syncCallAudio } from './shared/call-audio.js';
 import { VERSION } from './shared/version.js';
+import { GLASS_STYLES, OUTCOME_ICON, dayLabel, glassText, parseCallTitle, summarize } from './intercom-glass.js';
 
 const CARD_VERSION = VERSION;
+// How long a card detached during a call waits to be put back on the page
+// before it hangs up.
+const DETACH_GRACE_MS = 5000;
 
 // ---------------------------------------------------------------------------
 // i18n — covers all BTicino intercom markets
@@ -794,6 +808,7 @@ class BticinoIntercomCard extends HTMLElement {
     this._answeredRingSessionId = null;
     this._savedActionBarHTML = null;
     this._missedCallTimer = null;
+    this._detachTimer = null;
     // camera -> { picture, path, at }: the poster shown for each camera
     this._posters = new Map();
     // camera -> { picture, at }: the last poster that could not be loaded
@@ -857,9 +872,22 @@ class BticinoIntercomCard extends HTMLElement {
       ignore_ssl_warning: config.ignore_ssl_warning ?? false,
       action_layout: config.action_layout || 'fill',
       title: config.title || null,
+      // 'glass': the look of a glass dashboard (see intercom-glass.js)
+      style: config.style === 'glass' ? 'glass' : 'default',
+      // the glass look's buttons, each of which can be left out
+      show_open: config.show_open ?? true,
+      show_talk: config.show_talk ?? true,
+      show_mic: config.show_mic ?? true,
+      show_reject: config.show_reject ?? true,
+      show_call_home: config.show_call_home ?? true,
+      show_history: config.show_history ?? true,
     };
     this._activeIndex = 0;
     if (this._hass) this._render();
+  }
+
+  get _glass() {
+    return this._config?.style === 'glass';
   }
 
   getCardSize() {
@@ -878,17 +906,74 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   connectedCallback() {
+    if (this._detachTimer) {
+      // Back on the page within the grace period (the dashboard moved the
+      // card, e.g. when the phone rotates): keep the call that is going on.
+      clearTimeout(this._detachTimer);
+      this._detachTimer = null;
+      if (this._config && this._hass) this._render();
+      this._restoreLiveView();
+      return;
+    }
     if (this._config && this._hass) this._render();
     this._subscribeCallEvents();
     this._checkAutoAnswer();
   }
 
   disconnectedCallback() {
+    if (this._playing) {
+      // The dashboard detaches and re-attaches cards when the layout changes
+      // (rotating an iPhone does it). Hanging up now would end an answered
+      // call; wait a moment for the card to come back.
+      clearTimeout(this._detachTimer);
+      this._detachTimer = setTimeout(() => {
+        this._detachTimer = null;
+        this._detach();
+      }, DETACH_GRACE_MS);
+      return;
+    }
+    this._detach();
+  }
+
+  _detach() {
+    clearInterval(this._glassTimer);
+    this._glassTimer = null;
     this._hangUp();
     this._ignoredRings.clear();
     this._lastSensorRing = null;
     this._unsubscribeCallEvents();
     document.removeEventListener('click', this._boundDocClick);
+  }
+
+  /**
+   * The card was drawn again during a call: put the live view back on the new
+   * elements instead of the idle screen.
+   */
+  _restoreLiveView() {
+    if (!this._playing) return;
+    // Open the video area at once: the opening animation, started while the
+    // page is laid out again (a rotation), could stop half way on an iPhone.
+    const wrapper = this.shadowRoot?.querySelector('.media-wrapper');
+    if (wrapper) wrapper.style.transition = 'none';
+    this.shadowRoot?.querySelector('ha-card')?.classList.add('expanded');
+    if (wrapper) {
+      void wrapper.offsetHeight; // apply the open state before animations come back
+      window.requestAnimationFrame(() => {
+        wrapper.style.transition = '';
+      });
+    }
+    this.shadowRoot?.getElementById('idle-overlay')?.classList.add('hidden');
+    this.shadowRoot?.getElementById('call-overlay')?.classList.add('hidden');
+    if (this._state !== STATE.LIVE) this.shadowRoot?.getElementById('connecting-overlay')?.classList.add('visible');
+    if (this._session) this._onCallState(this._session);
+    this.shadowRoot
+      ?.getElementById('video')
+      ?.play?.()
+      ?.catch?.(() => {});
+    this._updateMicUI();
+    this._updateTabStates();
+    this._showControls();
+    this._hideControlsDelayed();
   }
 
   // ========== Rendering ==========
@@ -905,6 +990,11 @@ class BticinoIntercomCard extends HTMLElement {
     const isFirefox = /Firefox/i.test(navigator.userAgent);
     const isInsecure = !window.isSecureContext;
     const showSslWarning = isInsecure && !this._config.ignore_ssl_warning && !this._sslWarningDismissed;
+
+    if (this._glass) {
+      this._renderGlass({ showTabs, isFirefox, showSslWarning });
+      return;
+    }
 
     this.shadowRoot.innerHTML = `
       <style>${CARD_STYLES}</style>
@@ -1032,6 +1122,450 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   // ========== Event binding ==========
+
+  // ========== Glass look ==========
+
+  /**
+   * The glass look keeps the elements the call and the ring work on (video,
+   * overlays, history ids) and draws the rest anew: two tabs, a round button
+   * at rest instead of a picture, round buttons under the view.
+   */
+  _renderGlass({ showTabs, isFirefox, showSslWarning }) {
+    const c = this._config;
+    const ic = this._activeIntercom;
+    const L = (k) => glassText(k, this._lang);
+    const intercoms = c.intercoms;
+    const open = c.show_open ? this._openAction(ic) : null;
+    if (!c.show_history) this._glassTab = 'live';
+    const tab = this._glassTab || 'live';
+    const otherActions = ic.actions
+      .map((a, i) => ({ a, i }))
+      .filter(({ a }) => !a.entity?.startsWith('lock.'))
+      .map(({ a, i }) => {
+        const { icon, label } = this._resolveAction(a);
+        return `<button class="g-c sm" data-action-idx="${i}" title="${this._esc(label)}"><span class="g-o"><ha-icon icon="${this._esc(icon)}"></ha-icon></span>${this._esc(label)}</button>`;
+      })
+      .join('');
+
+    this.shadowRoot.innerHTML = `
+      <style>${CARD_STYLES}${GLASS_STYLES}</style>
+      <ha-card class="glass${tab === 'calls' ? ' g-on-calls' : ''}">
+        ${
+          isFirefox
+            ? `<div class="warning-banner firefox"><ha-icon icon="mdi:firefox"></ha-icon><div>Firefox is not supported — this card requires <b>Chrome</b> or a Chromium-based browser.</div></div>`
+            : ''
+        }
+        ${
+          showSslWarning
+            ? `<div class="warning-banner ssl" id="ssl-warning"><ha-icon icon="mdi:shield-alert-outline"></ha-icon><div>Non-secure connection (HTTP) — the microphone requires HTTPS.</div><button class="dismiss-btn" id="dismiss-ssl">${_t('dismiss', this._lang)}</button></div>`
+            : ''
+        }
+        ${
+          c.show_history
+            ? `<div class="g-tabs">
+          <button class="g-tab" data-gtab="live" aria-pressed="${tab === 'live'}"><ha-icon icon="mdi:video-outline"></ha-icon>${L('live')}</button>
+          <button class="g-tab" data-gtab="calls" aria-pressed="${tab === 'calls'}"><ha-icon icon="mdi:history"></ha-icon>${L('calls')}<span class="g-badge" id="g-badge" hidden></span></button>
+        </div>`
+            : ''
+        }
+        <div class="g-pane g-live">
+          <div class="tab-bar${showTabs ? '' : ' hidden'}" id="tab-bar">
+            ${intercoms.map((it, i) => `<button class="tab${i === this._activeIndex ? ' active' : ''}" data-tab-idx="${i}">${this._esc(it.name)}</button>`).join('')}
+          </div>
+          <div class="content-row g-rest" id="content-row">
+            <button class="g-c sm" id="call-pill" title="${L('watch')}" aria-label="${L('watch')}"><span class="g-o"><ha-icon icon="mdi:video-outline"></ha-icon></span></button>
+            <div class="g-mtxt"><b>${this._esc(ic.name)}</b><small class="content-name">${L('nobody')}</small></div>
+            ${
+              ic.call_home && c.show_call_home
+                ? `<button class="g-c sm" id="call-home-pill" title="${_t('call_home', this._lang)}" aria-label="${_t('call_home', this._lang)}"><span class="g-o"><ha-icon icon="mdi:home-outline"></ha-icon></span></button>`
+                : ''
+            }
+            ${open ? `<button class="g-c sm g" data-g="open" title="${L('open')}" aria-label="${L('open')}"><span class="g-o"><ha-icon icon="mdi:door-open"></ha-icon></span></button>` : ''}
+          </div>
+          <div class="media-wrapper">
+            <div class="video-area" id="video-area">
+              <video id="video" autoplay playsinline muted></video>
+              <audio id="call-audio" autoplay></audio>
+              <div class="idle-overlay hidden" id="idle-overlay"></div>
+              <div class="call-overlay hidden" id="call-overlay"></div>
+              <div class="connecting-overlay" id="connecting-overlay">
+                <div class="connecting-rings"><div class="ring"></div><div class="ring"></div><div class="ring-center">${ICON_PHONE}</div></div>
+                <div class="connecting-text">${L('connecting')}</div>
+              </div>
+              <div class="error-overlay" id="error-overlay">
+                <svg class="error-icon" viewBox="0 0 24 24"><path d="M13,13H11V7H13M13,17H11V15H13M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2Z"/></svg>
+                <div class="error-msg" id="error-msg"></div>
+                <button class="error-dismiss" id="error-dismiss">${_t('dismiss', this._lang)}</button>
+              </div>
+              <div class="g-vtag" id="g-vtag"><i></i><span></span></div>
+              <div class="g-vtime" id="g-vtime"></div>
+              <button class="g-fs" id="vc-fullscreen" title="Fullscreen"><ha-icon icon="mdi:fullscreen"></ha-icon></button>
+            </div>
+          </div>
+          <div class="g-ctrls" id="g-ctrls"></div>
+          <div class="action-bar" id="action-bar">${otherActions}</div>
+        </div>
+        ${c.show_history ? `<div class="g-pane g-callsp"><div class="g-sum" id="g-sum"></div><div class="g-list" id="history-list"></div></div>` : ''}
+        <div class="history-detail g-detail" id="history-detail">
+          <div class="g-photo"><img id="history-detail-img" alt="" /></div>
+          <div class="g-dbar">
+            <button class="g-rb" id="detail-prev" title="${L('previous')}" aria-label="${L('previous')}"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
+            <div class="g-dt" id="history-detail-title"></div>
+            <button class="g-rb" id="detail-next" title="${L('next')}" aria-label="${L('next')}"><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+            <button class="g-rb" id="history-detail-close" title="${L('close')}" aria-label="${L('close')}"><ha-icon icon="mdi:close"></ha-icon></button>
+          </div>
+          <div id="history-detail-bar" hidden></div>
+        </div>
+      </ha-card>
+    `;
+    this._bindEvents();
+    const root = this.shadowRoot;
+    root.querySelectorAll('[data-gtab]').forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._glassSetTab(b.dataset.gtab);
+      }),
+    );
+    root.querySelectorAll('.action-bar [data-action-idx]').forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._executeAction(parseInt(b.dataset.actionIdx, 10), b);
+      }),
+    );
+    root.querySelector('[data-g="open"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._glassOpenDoor(e.currentTarget);
+    });
+    this._updateActionStates();
+    this._syncRingingCall();
+    this._updateGlass();
+    if (c.show_history) {
+      if (this._glassCalls) this._glassRenderCalls();
+      if (!this._glassHistoryLoaded) this._glassLoadHistory();
+    }
+  }
+
+  /** The intercom's door: its first lock action. */
+  _openAction(ic = this._activeIntercom) {
+    return ic?.actions?.find((a) => a.entity?.startsWith('lock.')) || null;
+  }
+
+  _glassOpenDoor(btn) {
+    if (this._ringData) this._openDoorDuringRing();
+    else {
+      const a = this._openAction();
+      if (a && this._hass) {
+        const [domain, service] = (a.service || 'lock.unlock').split('.');
+        this._hass.callService(domain, service, a.service_data || {}, { entity_id: a.entity });
+      }
+    }
+    if (btn) {
+      btn.classList.remove('pulse');
+      void btn.offsetWidth;
+      btn.classList.add('pulse');
+      setTimeout(() => btn.classList.remove('pulse'), 400);
+    }
+  }
+
+  _glassSetTab(tab) {
+    this._glassTab = tab === 'calls' ? 'calls' : 'live';
+    const card = this.shadowRoot?.querySelector('ha-card');
+    card?.classList.toggle('g-on-calls', this._glassTab === 'calls');
+    card?.classList.remove('g-detail-on');
+    this.shadowRoot
+      ?.querySelectorAll('[data-gtab]')
+      .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.gtab === this._glassTab)));
+    if (this._glassTab === 'calls') {
+      this._glassMarkSeen();
+      this._glassLoadHistory();
+    }
+  }
+
+  /**
+   * The buttons under the view and its label, from what the card knows:
+   * ringing (answer, open, reject), watching (talk, open, close) or talking
+   * (microphone, open, hang up).
+   */
+  _updateGlass() {
+    if (!this._glass) return;
+    const root = this.shadowRoot;
+    const box = root?.getElementById('g-ctrls');
+    if (!box) return;
+    const c = this._config;
+    const L = (k) => glassText(k, this._lang);
+    const card = root.querySelector('ha-card');
+    const ringing = !!this._ringData;
+    if ((ringing || this._playing) && this._glassTab === 'calls') this._glassSetTab('live');
+    if (this._micActive) this._glassTalk = true;
+    // talking without a microphone yet (answered from a preview, «Talk»):
+    // open it once; turned off afterwards, it stays off
+    if (this._glassTalk && this._playing && this._state === STATE.LIVE && !this._micActive && !this._glassMicAsked) {
+      this._glassMicAsked = true;
+      this._session?.setMic(true);
+    }
+    const home = this._playing && this._callTarget === 'home' && !!this._activeIntercom?.call_home;
+    card?.classList.toggle('g-audio', home);
+    const canOpen = c.show_open && !!this._openAction(this._ringIntercom() || this._activeIntercom);
+    const btn = (id, icon, label, cls = '') =>
+      `<button class="g-c ${cls}" data-gc="${id}" title="${label}"><span class="g-o"><ha-icon icon="${icon}"></ha-icon></span>${label}</button>`;
+    const out = [];
+    if (ringing) {
+      out.push(btn('answer', 'mdi:phone', L('answer'), 'g'));
+      if (canOpen) out.push(btn('open', 'mdi:door-open', L('open')));
+      if (c.show_reject) out.push(btn('reject', 'mdi:phone-hangup', L('reject'), 'r'));
+    } else if (this._playing && (this._glassTalk || home)) {
+      if (c.show_mic)
+        out.push(
+          btn('mic', this._micActive ? 'mdi:microphone' : 'mdi:microphone-off', L('mic'), this._micActive ? 'on' : ''),
+        );
+      if (canOpen) out.push(btn('open', 'mdi:door-open', L('open'), 'g'));
+      out.push(btn('hangup', 'mdi:phone-hangup', L('hang_up'), 'r'));
+    } else if (this._playing) {
+      if (c.show_talk) out.push(btn('talk', 'mdi:phone', L('talk'), 'g'));
+      if (canOpen) out.push(btn('open', 'mdi:door-open', L('open')));
+      out.push(btn('hangup', 'mdi:video-off-outline', L('close')));
+    }
+    const html = out.join('');
+    if (box.innerHTML !== html) {
+      box.innerHTML = html;
+      box.querySelectorAll('[data-gc]').forEach((b) =>
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const what = b.dataset.gc;
+          if (what === 'answer') this._answerIncomingCall();
+          else if (what === 'reject') this._rejectIncomingCall();
+          else if (what === 'open') this._glassOpenDoor(b);
+          else if (what === 'hangup') this._hangUp();
+          else if (what === 'mic') this._toggleMic();
+          else if (what === 'talk') {
+            this._glassTalk = true;
+            this._updateGlass();
+          }
+        }),
+      );
+    }
+    const tag = root.getElementById('g-vtag');
+    if (tag) {
+      const live = this._state === STATE.LIVE;
+      tag.classList.toggle('off', !live);
+      const text = !live ? L('connecting') : home ? L('calling_home') : this._glassTalk ? L('in_call') : L('on_air');
+      const span = tag.querySelector('span');
+      if (span && span.textContent !== text) span.textContent = text;
+    }
+    this._glassTick();
+  }
+
+  /** The intercom that rings, when one does. */
+  _ringIntercom() {
+    const cam = this._ringData?.camera_entity_id;
+    return cam ? this._config.intercoms.find((ic) => ic.camera === cam) : null;
+  }
+
+  /** The time on the view: how long it has been live. */
+  _glassTick() {
+    const el = this.shadowRoot?.getElementById('g-vtime');
+    const live = this._playing && this._state === STATE.LIVE;
+    if (!live) {
+      this._glassSince = null;
+      clearInterval(this._glassTimer);
+      this._glassTimer = null;
+      if (el) el.textContent = '';
+      return;
+    }
+    if (!this._glassSince) this._glassSince = Date.now();
+    const draw = () => {
+      const s = Math.floor((Date.now() - this._glassSince) / 1000);
+      const t = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+      const e = this.shadowRoot?.getElementById('g-vtime');
+      if (e && e.textContent !== t) e.textContent = t;
+    };
+    draw();
+    if (!this._glassTimer) this._glassTimer = setInterval(draw, 1000);
+  }
+
+  /** Every call of the intercom's entry, newest first, with its photo. */
+  async _glassLoadHistory() {
+    if (!this._hass || this._glassLoading) return;
+    const entryId = this._getConfigEntryId();
+    if (!entryId) {
+      this._glassCalls = [];
+      this._glassNoEntry = true;
+      this._glassRenderCalls();
+      return;
+    }
+    this._glassLoading = true;
+    if (!this._glassCalls) this._glassRenderCalls();
+    try {
+      const entry = await this._hass.callWS({
+        type: 'media_source/browse_media',
+        media_content_id: `media-source://bticino_intercom/${entryId}`,
+      });
+      const events = [];
+      for (const module of entry.children || []) {
+        const mod = await this._hass.callWS({
+          type: 'media_source/browse_media',
+          media_content_id: module.media_content_id,
+        });
+        events.push(...(mod.children || []).map((e) => ({ ...e, moduleName: module.title })));
+      }
+      events.sort((a, b) => (b.title || '').localeCompare(a.title || ''));
+      const calls = [];
+      for (const ev of events.slice(0, 40)) {
+        const p = parseCallTitle(ev.title, ev.moduleName);
+        if (p) calls.push({ ...p, ev, thumb: '' });
+      }
+      const signed = this._glassThumbs || (this._glassThumbs = new Map());
+      for (const call of calls) {
+        const path = call.ev.thumbnail;
+        if (!path) continue;
+        if (!signed.has(path)) {
+          try {
+            const { path: s } = await this._hass.callWS({ type: 'auth/sign_path', path, expires: 3600 });
+            signed.set(path, s);
+          } catch {
+            signed.set(path, '');
+          }
+        }
+        call.thumb = signed.get(path);
+        call.ev._signedThumb = call.thumb;
+      }
+      this._glassCalls = calls;
+      this._glassNoEntry = false;
+      this._historyEvents = calls.map((c) => c.ev);
+      this._glassHistoryLoaded = true;
+    } catch (e) {
+      this._glassCalls = this._glassCalls || [];
+      this._glassError = e?.message || String(e);
+    } finally {
+      this._glassLoading = false;
+    }
+    this._glassRenderCalls();
+  }
+
+  _glassSeenKey() {
+    return `bticino-intercom-seen:${this._activeIntercom?.camera || ''}`;
+  }
+
+  /** Calls after this were not looked at yet: they make the badge. */
+  _glassSeen() {
+    try {
+      return Number(window.localStorage.getItem(this._glassSeenKey())) || 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  _glassMarkSeen() {
+    try {
+      window.localStorage.setItem(this._glassSeenKey(), String(Date.now()));
+    } catch {
+      /* the badge just stays */
+    }
+    const badge = this.shadowRoot?.getElementById('g-badge');
+    if (badge) badge.hidden = true;
+  }
+
+  _glassRenderCalls() {
+    const root = this.shadowRoot;
+    const list = root?.getElementById('history-list');
+    const sum = root?.getElementById('g-sum');
+    if (!list) return;
+    const L = (k) => glassText(k, this._lang);
+    const calls = this._glassCalls;
+    const badge = root.getElementById('g-badge');
+    if (!calls) {
+      list.innerHTML = `<div class="g-empty">${L('loading')}</div>`;
+      if (sum) sum.innerHTML = '';
+      return;
+    }
+    const seen = this._glassSeen();
+    const today = summarize(calls);
+    const unseen = today.todays.filter((c) => c.outcome === 'missed' && c.at.getTime() > seen).length;
+    if (badge) {
+      const show = this._glassTab !== 'calls' && unseen > 0;
+      badge.hidden = !show;
+      badge.textContent = show ? String(unseen) : '';
+    }
+    if (sum) {
+      sum.innerHTML = calls.length
+        ? [
+            `<span><ha-icon icon="mdi:phone"></ha-icon>${L('today')} ${today.today}</span>`,
+            today.missedToday
+              ? `<span class="miss"><ha-icon icon="mdi:phone-missed"></ha-icon>${L('missed_n')(today.missedToday)}</span>`
+              : '',
+            today.last
+              ? `<span><ha-icon icon="mdi:clock-outline"></ha-icon>${L('last')} ${today.last.time}</span>`
+              : '',
+          ].join('')
+        : '';
+    }
+    if (!calls.length) {
+      list.innerHTML = `<div class="g-empty">${this._glassNoEntry ? L('no_entry') : L('no_calls')}</div>`;
+      return;
+    }
+    // a few at a time: forty calls would make a very long card
+    const shown = Math.min(calls.length, this._glassShown || 15);
+    let day = null;
+    let html = '';
+    calls.slice(0, shown).forEach((c, i) => {
+      if (c.date !== day) {
+        day = c.date;
+        html += `<div class="g-day">${this._esc(dayLabel(c.date, this._lang))}</div>`;
+      }
+      html += `<button class="g-call" data-call="${i}">
+        <span class="g-thumb">${c.thumb ? `<img src="${c.thumb}" alt="" loading="lazy" />` : '<ha-icon icon="mdi:doorbell-video"></ha-icon>'}</span>
+        <span class="g-t"><b>${c.time}</b><small>${this._esc(c.module)}</small></span>
+        <span class="g-tag ${c.outcome}"><ha-icon icon="${OUTCOME_ICON[c.outcome]}"></ha-icon>${L(c.outcome)}</span>
+      </button>`;
+    });
+    if (shown < calls.length) html += `<button class="g-more" id="g-more">${L('more')}</button>`;
+    list.innerHTML = html;
+    root.getElementById('g-more')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._glassShown = shown + 15;
+      this._glassRenderCalls();
+    });
+    list.querySelectorAll('[data-call]').forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const i = parseInt(b.dataset.call, 10);
+        this._openHistoryDetail(calls[i].ev, this._getConfigEntryId(), i);
+      }),
+    );
+  }
+
+  /** One call, big: the photo it took, with the arrows to the next ones. */
+  async _openGlassDetail(event, entryId, idx) {
+    const root = this.shadowRoot;
+    const img = root.getElementById('history-detail-img');
+    const title = root.getElementById('history-detail-title');
+    const call = this._glassCalls?.[idx];
+    if (!img || !call) return;
+    this._detailIdx = idx;
+    this._detailEntryId = entryId;
+    const L = (k) => glassText(k, this._lang);
+    title.innerHTML = `${this._esc(dayLabel(call.date, this._lang))} · ${call.time}<small>${L(call.outcome)} · ${this._esc(call.module)}</small>`;
+    img.onerror = () => {
+      if (call.thumb && img.src !== call.thumb) img.src = call.thumb;
+    };
+    img.src = call.thumb || '';
+    root.querySelector('ha-card')?.classList.add('g-detail-on');
+    root.getElementById('history-detail')?.classList.add('open');
+    root.getElementById('detail-prev').disabled = idx <= 0;
+    root.getElementById('detail-next').disabled = idx >= this._glassCalls.length - 1;
+    const eventId = event.media_content_id?.split('/').pop();
+    if (!eventId || !entryId) return;
+    try {
+      const { path } = await this._hass.callWS({
+        type: 'auth/sign_path',
+        path: `/api/bticino_intercom/image/${entryId}/${eventId}/snapshot`,
+        expires: 300,
+      });
+      if (this._detailIdx === idx) img.src = path;
+    } catch {
+      /* the thumbnail stays */
+    }
+  }
 
   _bindEvents() {
     const $ = (id) => this.shadowRoot.getElementById(id);
@@ -1179,7 +1713,7 @@ class BticinoIntercomCard extends HTMLElement {
 
   _updateTabStates() {
     const tabs = this.shadowRoot?.querySelectorAll('.tab');
-    if (!tabs) return;
+    if (!tabs) return this._updateGlass();
     const isRinging = this.shadowRoot?.querySelector('ha-card')?.classList.contains('ringing');
     tabs.forEach((tab, i) => {
       tab.classList.remove('ring', 'live');
@@ -1197,6 +1731,7 @@ class BticinoIntercomCard extends HTMLElement {
         tab.textContent = origName;
       }
     });
+    this._updateGlass();
   }
 
   _showError(message) {
@@ -1235,6 +1770,8 @@ class BticinoIntercomCard extends HTMLElement {
     const videoArea = this.shadowRoot?.getElementById('video-area');
     const camera = this._activeIntercom?.camera;
     if (!videoArea || !this._hass || !camera) return;
+    // the glass look shows no still at rest: it would keep the panel busy
+    if (this._glass && !this._playing) return;
     const shown = this._posters.get(camera);
     // a render or a switch of intercom starts from a bare video area
     if (shown && !videoArea.style.backgroundImage) this._drawPoster(videoArea, shown.path);
@@ -1370,6 +1907,8 @@ class BticinoIntercomCard extends HTMLElement {
     if (this._playing) return;
     // Kept on the instance so a reconnect redials the same target.
     this._callTarget = this._activeIntercom?.call_home ? target : 'external';
+    // calling the house is talking, as answering a ring is; watching is silent
+    if (this._callTarget === 'home') this._glassTalk = true;
     this.shadowRoot?.querySelector('ha-card')?.classList.add('expanded');
     this._wantPlay = true;
     this._playing = true;
@@ -1391,6 +1930,10 @@ class BticinoIntercomCard extends HTMLElement {
     this._clearRingState();
     this._hideControls();
     this._cleanup();
+    // only now that the microphone is closed: while it is open the glass look
+    // takes the view for a call, and the next one would open it by itself
+    this._glassTalk = false;
+    this._glassMicAsked = false;
     const video = this.shadowRoot?.getElementById('video');
     if (video) {
       video.srcObject = null;
@@ -1428,6 +1971,7 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   _updateMicUI() {
+    this._updateGlass();
     const btn = this.shadowRoot?.getElementById('vc-mic');
     if (!btn) return;
     btn.innerHTML = `<ha-icon icon="mdi:${this._micActive ? 'microphone' : 'microphone-off'}"></ha-icon>`;
@@ -1448,7 +1992,9 @@ class BticinoIntercomCard extends HTMLElement {
       entityId: this._callEntity,
       wantsVideo: this._callWantsVideo,
       // this card asks for the microphone up front only when told to
-      autoMic: !!this._config?.auto_mic,
+      // (the glass look opens it once the call is up, and only to talk: an
+      // iPhone sends silence from a microphone opened before the connection)
+      autoMic: !this._glass && !!this._config?.auto_mic,
       hangUpInBackground: !!this._config?.hang_up_in_background,
       maxReconnects: this._maxRetries,
       onState: (session) => {
@@ -1642,6 +2188,7 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   async _openHistoryDetail(event, entryId, idx) {
+    if (this._glass) return this._openGlassDetail(event, entryId, idx);
     const detail = this.shadowRoot.getElementById('history-detail');
     const img = this.shadowRoot.getElementById('history-detail-img');
     const title = this.shadowRoot.getElementById('history-detail-title');
@@ -1715,6 +2262,7 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   _closeHistoryDetail() {
+    this.shadowRoot?.querySelector('ha-card')?.classList.remove('g-detail-on');
     this.shadowRoot.getElementById('history-detail')?.classList.remove('open');
   }
 
@@ -1892,7 +2440,11 @@ class BticinoIntercomCard extends HTMLElement {
     if (camIdx !== this._activeIndex) {
       this._switchIntercom(camIdx);
     }
-    setTimeout(() => this._startCall(), 500);
+    setTimeout(() => {
+      // the link of a notification answers, so the glass look opens the microphone
+      if (!this._playing) this._glassTalk = true;
+      this._startCall();
+    }, 500);
   }
 
   // ========== Ring overlay ==========
@@ -1908,6 +2460,8 @@ class BticinoIntercomCard extends HTMLElement {
     this._restoreActionBar();
     this._updateTabStates();
     this._ringData = null;
+    // the glass look's buttons follow the ring, which is over only now
+    this._updateGlass();
   }
 
   _playRingtone() {
@@ -1940,6 +2494,7 @@ class BticinoIntercomCard extends HTMLElement {
       this._render();
     }
     this._answeredRingSessionId = data.session_id;
+    this._glassTalk = true;
     this.shadowRoot?.querySelector('ha-card')?.classList.remove('ringing');
     this._stopRingtone();
     this._restoreActionBar();
@@ -2004,7 +2559,7 @@ class BticinoIntercomCard extends HTMLElement {
           <div class="ring-label-text">${_t('someone_at_door', this._lang)}</div>
           <div class="ring-label-sub">${this._esc(moduleName)}</div>
         </div>
-        <div class="ring-badge">● RING</div>
+        <div class="ring-badge">${this._glass ? glassText('ringing', this._lang) : '● RING'}</div>
       </div>
     `;
 
@@ -2027,6 +2582,7 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   _showRingActions() {
+    if (this._glass) return this._updateGlass();
     const bar = this.shadowRoot?.getElementById('action-bar');
     if (!bar) return;
     if (this._savedActionBarHTML === null) this._savedActionBarHTML = bar.innerHTML;
@@ -2050,6 +2606,7 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   _restoreActionBar() {
+    if (this._glass) return;
     const bar = this.shadowRoot?.getElementById('action-bar');
     if (!bar || this._savedActionBarHTML === null) return;
     bar.innerHTML = this._savedActionBarHTML;
@@ -2074,6 +2631,7 @@ class BticinoIntercomCard extends HTMLElement {
   }
 
   _showMissedCall() {
+    if (this._glass) setTimeout(() => this._glassLoadHistory(), 4000);
     const nameEl = this.shadowRoot?.querySelector('.content-name');
     if (nameEl) {
       const original = nameEl.textContent;
@@ -2117,6 +2675,16 @@ class BticinoIntercomCard extends HTMLElement {
 // ---------------------------------------------------------------------------
 // Visual Editor
 // ---------------------------------------------------------------------------
+
+// The glass look's buttons the editor can switch off, with what it says.
+const GLASS_SWITCHES = [
+  ['show_open', 'Open button (the first lock action)'],
+  ['show_talk', 'Talk button while watching'],
+  ['show_mic', 'Microphone button in a call'],
+  ['show_reject', 'Reject button while it rings'],
+  ['show_call_home', 'Call the house button'],
+  ['show_history', 'Calls tab'],
+];
 
 const EDITOR_STYLES = `
   :host { display: block; }
@@ -2213,6 +2781,8 @@ class BticinoIntercomCardEditor extends HTMLElement {
       hang_up_in_background: config.hang_up_in_background ?? true,
       ignore_ssl_warning: config.ignore_ssl_warning ?? false,
       max_actions: config.max_actions ?? 4,
+      style: config.style === 'glass' ? 'glass' : 'default',
+      ...Object.fromEntries(GLASS_SWITCHES.map(([key]) => [key, config[key] ?? true])),
       intercoms: (config.intercoms || []).map((ic) => ({
         name: ic.name || '',
         camera: ic.camera || '',
@@ -2238,6 +2808,8 @@ class BticinoIntercomCardEditor extends HTMLElement {
     if (cfg.hang_up_in_background === true) delete cfg.hang_up_in_background;
     if (cfg.ignore_ssl_warning === false) delete cfg.ignore_ssl_warning;
     if (cfg.max_actions === 4) delete cfg.max_actions;
+    if (cfg.style !== 'glass') delete cfg.style;
+    for (const [key] of GLASS_SWITCHES) if (cfg[key] === true) delete cfg[key];
     cfg.intercoms = cfg.intercoms.map((ic) => {
       const out = {
         name: ic.name,
@@ -2302,6 +2874,25 @@ class BticinoIntercomCardEditor extends HTMLElement {
         </div>
 
         <div class="section">
+          <div class="section-title">Look</div>
+          <div class="field-group">
+            <label class="field-label" for="ed-style">Style</label>
+            <select id="ed-style" class="native-select">
+              <option value="default">Default</option>
+              <option value="glass">Glass (Live and Calls tabs, round buttons)</option>
+            </select>
+          </div>
+          <div id="ed-glass"${c.style === 'glass' ? '' : ' hidden'}>
+            ${GLASS_SWITCHES.map(
+              ([key, label]) => `<div class="toggle-row">
+              <span class="toggle-label">${label}</span>
+              <ha-switch data-glass-switch="${key}"></ha-switch>
+            </div>`,
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="section">
           <div class="section-title">Intercoms</div>
           <div id="ed-intercoms"></div>
           <button class="add-btn" id="ed-add-intercom">+ Add intercom</button>
@@ -2315,6 +2906,10 @@ class BticinoIntercomCardEditor extends HTMLElement {
     $('ed-auto-mic').checked = c.auto_mic;
     $('ed-hang-up-in-background').checked = c.hang_up_in_background;
     $('ed-ignore-ssl').checked = c.ignore_ssl_warning;
+    $('ed-style').value = c.style;
+    this.shadowRoot.querySelectorAll('[data-glass-switch]').forEach((el) => {
+      el.checked = c[el.dataset.glassSwitch] !== false;
+    });
 
     this._renderIntercoms();
     this._bindEditorEvents();
@@ -2497,6 +3092,17 @@ class BticinoIntercomCardEditor extends HTMLElement {
       this._config.ignore_ssl_warning = e.target.checked;
       this._fire();
     });
+    $('ed-style')?.addEventListener('change', (e) => {
+      this._config.style = e.target.value;
+      $('ed-glass').hidden = e.target.value !== 'glass';
+      this._fire();
+    });
+    this.shadowRoot.querySelectorAll('[data-glass-switch]').forEach((el) =>
+      el.addEventListener('change', (e) => {
+        this._config[el.dataset.glassSwitch] = e.target.checked;
+        this._fire();
+      }),
+    );
 
     // Add intercom
     $('ed-add-intercom')?.addEventListener('click', () => {
