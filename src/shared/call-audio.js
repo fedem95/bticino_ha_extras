@@ -15,3 +15,14 @@ export function syncCallAudio(player, stream, muted, resume = false) {
   played?.catch?.(() => {});
   return played ?? null;
 }
+
+/**
+ * Call it from the tap that starts a call. A phone lets a page start sound only
+ * while it handles a tap, and the sound of a call comes seconds later: playing
+ * the empty player now keeps it allowed until then.
+ */
+export function allowCallAudio(player) {
+  if (!player || player.srcObject) return;
+  player.muted = false;
+  player.play()?.catch?.(() => {});
+}

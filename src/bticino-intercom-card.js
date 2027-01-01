@@ -54,7 +54,7 @@
  */
 
 import { BticinoCallSession, CALL_STATE } from './shared/webrtc.js';
-import { syncCallAudio } from './shared/call-audio.js';
+import { allowCallAudio, syncCallAudio } from './shared/call-audio.js';
 import { VERSION } from './shared/version.js';
 import { GLASS_STYLES, OUTCOME_ICON, dayLabel, glassText, parseCallTitle, summarize } from './intercom-glass.js';
 
@@ -1919,6 +1919,7 @@ class BticinoIntercomCard extends HTMLElement {
     this.shadowRoot?.getElementById('connecting-overlay')?.classList.add('visible');
 
     this._setState(STATE.CONNECTING);
+    allowCallAudio(this.shadowRoot?.getElementById('call-audio'));
     this._connect();
   }
 
@@ -2028,7 +2029,11 @@ class BticinoIntercomCard extends HTMLElement {
   /** Everything the card draws about a call, taken from the call itself. */
   _onCallState(call) {
     const audio = this.shadowRoot?.getElementById('call-audio');
-    syncCallAudio(audio, call.state === CALL_STATE.ERROR ? null : call.stream, this._muted);
+    const played = syncCallAudio(audio, call.state === CALL_STATE.ERROR ? null : call.stream, this._muted);
+    played?.catch?.((err) => {
+      // a play() aborted by a new stream is not a refusal: the next one plays
+      if (err?.name === 'NotAllowedError' && this._session === call && !audio.muted) this._soundOnNextTap();
+    });
     const video = this.shadowRoot?.getElementById('video');
     if (video) {
       video.muted = true;
@@ -2051,6 +2056,28 @@ class BticinoIntercomCard extends HTMLElement {
     }
   }
 
+  /**
+   * The browser refused the sound of the call because no tap asked for it: say
+   * so, and start it at the next tap on the card. The sound button of the
+   * default look would mute what this tap starts, so there it only starts it.
+   */
+  _soundOnNextTap() {
+    if (this._soundTap) return;
+    this._notify(glassText('tap_for_sound', this._lang));
+    this._soundTap = (event) => {
+      this._forgetSoundTap();
+      if (event.composedPath().some((node) => node.id === 'vc-volume')) event.stopPropagation();
+      const audio = this.shadowRoot?.getElementById('call-audio');
+      syncCallAudio(audio, audio?.srcObject, this._muted, true);
+    };
+    this.addEventListener('click', this._soundTap, true);
+  }
+
+  _forgetSoundTap() {
+    if (this._soundTap) this.removeEventListener('click', this._soundTap, true);
+    this._soundTap = null;
+  }
+
   /** Once the picture is live, the still taken when it rang is in the way. */
   _fadeRingSnapshot() {
     const snapshot = this.shadowRoot?.getElementById('ring-snapshot');
@@ -2066,6 +2093,7 @@ class BticinoIntercomCard extends HTMLElement {
     const call = this._session;
     this._session = null;
     call?.stop();
+    this._forgetSoundTap();
     const audio = this.shadowRoot?.getElementById('call-audio');
     if (audio) audio.srcObject = null;
     this._micActive = false;

@@ -170,6 +170,59 @@ test('watching stays silent until Talk', () => {
   assert.deepEqual(sessions[0].asked, [true]);
 });
 
+// A phone starts sound only while it handles a tap, and the sound of the
+// entrance comes seconds after the tap that asked for it.
+function watchWithSound(answers) {
+  const card = makeCard(makeHass());
+  const audio = card.shadowRoot.getElementById('call-audio');
+  const plays = [];
+  audio.play = () => {
+    plays.push(audio.srcObject ? 'call' : 'empty');
+    const error = Object.assign(new Error('refused'), { name: answers[plays.length - 1] });
+    return error.name ? Promise.reject(error) : Promise.resolve();
+  };
+  const notices = [];
+  card.addEventListener('hass-notification', (event) => notices.push(event.detail.message));
+  card.shadowRoot.getElementById('call-pill').click();
+  const during = [...plays];
+  sessions[0].stream = new MediaStream([{ kind: 'audio' }]);
+  live(sessions[0]);
+  return { card, audio, plays, notices, during };
+}
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('the tap that opens the view allows the sound that comes later', async () => {
+  const { audio, plays, notices, during } = watchWithSound([]);
+  assert.deepEqual(during, ['empty'], 'the player is asked to play while the tap is handled');
+  await settled();
+  assert.deepEqual(plays, ['empty', 'call']);
+  assert.equal(audio.muted, false);
+  assert.deepEqual(notices, []);
+});
+
+test('a refused sound is told, and the next tap starts it', async () => {
+  const { card, plays, notices } = watchWithSound([null, 'NotAllowedError']);
+  await settled();
+  assert.deepEqual(notices, ['Tocca il video per sentire l’audio.']);
+  card.shadowRoot.getElementById('video-area').click();
+  assert.deepEqual(plays, ['empty', 'call', 'call']);
+  card.shadowRoot.getElementById('video-area').click();
+  assert.equal(plays.length, 3, 'only the first tap starts it');
+});
+
+test('a sound interrupted by a new stream asks for no tap, and neither does a view that is closed', async () => {
+  const aborted = watchWithSound([null, 'AbortError']);
+  await settled();
+  assert.deepEqual(aborted.notices, []);
+  press(aborted.card, 'hangup');
+  sessions.length = 0;
+  const refused = watchWithSound([null, 'NotAllowedError']);
+  await settled();
+  press(refused.card, 'hangup');
+  refused.card.shadowRoot.getElementById('video-area').click();
+  assert.equal(refused.card._soundTap, null);
+});
+
 test('after a call with the microphone, watching is silent again', () => {
   const hass = makeHass();
   const card = makeCard(hass);

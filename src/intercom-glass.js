@@ -42,6 +42,7 @@ const TEXT = {
     no_entry: 'History not available for this intercom',
     previous: 'Previous',
     next: 'Next',
+    tap_for_sound: 'Tap the video to hear the sound.',
   },
   it: {
     live: 'Diretta',
@@ -73,6 +74,7 @@ const TEXT = {
     no_entry: 'Cronologia non disponibile per questo citofono',
     previous: 'Precedente',
     next: 'Successiva',
+    tap_for_sound: 'Tocca il video per sentire l’audio.',
   },
 };
 
