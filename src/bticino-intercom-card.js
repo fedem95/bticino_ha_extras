@@ -2565,20 +2565,41 @@ class BticinoIntercomCard extends HTMLElement {
 
     videoArea.prepend(snapshotDiv);
 
-    if (imageUrl) {
-      this._hass
-        .callWS({ type: 'auth/sign_path', path: imageUrl, expires: 60 })
-        .then(({ path }) => {
-          const img = document.createElement('img');
-          img.src = path;
-          img.alt = '';
-          snapshotDiv.insertBefore(img, snapshotDiv.firstChild);
-        })
-        .catch(() => {});
-    }
+    if (imageUrl) this._loadRingPhoto(snapshotDiv, eventData, imageUrl);
 
     this._showRingActions();
     if (playRingtone) this._playRingtone();
+  }
+
+  /**
+   * Show the visitor's photo. The ring carries the cloud's address, and
+   * `auth/sign_path` keeps only the path of what it signs: signed, a cloud
+   * address points at a page Home Assistant does not have. So the photo comes
+   * from the entrance's camera once it is stored, or straight from the cloud.
+   */
+  _loadRingPhoto(snapshotDiv, eventData, imageUrl) {
+    const remote = /^https?:/i.test(imageUrl);
+    const camera = eventData.camera_entity_id;
+    const show = (src, onError) => {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.onerror = () => {
+        img.remove();
+        onError?.();
+      };
+      img.src = src;
+      snapshotDiv.insertBefore(img, snapshotDiv.firstChild);
+    };
+    const fromCloud = () => remote && show(imageUrl);
+    const local = eventData.stored && camera ? `/api/camera_proxy/${camera}` : remote ? null : imageUrl;
+    if (!local) {
+      fromCloud();
+      return;
+    }
+    this._hass
+      .callWS({ type: 'auth/sign_path', path: local, expires: 60 })
+      .then(({ path }) => show(path, fromCloud))
+      .catch(fromCloud);
   }
 
   _showRingActions() {

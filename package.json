@@ -1,6 +1,6 @@
 {
   "name": "bticino-ha-extras",
-  "version": "2026.12.8-glass1",
+  "version": "2026.12.8-glass2",
   "private": true,
   "type": "module",
   "scripts": {

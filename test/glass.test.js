@@ -300,3 +300,40 @@ test('the visitor shows while it rings, also when the photo comes after the ring
   assert.deepEqual(buttons(card), ['answer', 'reject']);
   assert.equal(rung, 1, 'the photo does not ring again');
 });
+
+// The ring carries the cloud's address of the photo. Home Assistant signs only
+// the path of an address, so a signed cloud address is a page that is not there.
+async function ringWithCloudPhoto(ringing) {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const hass = makeHass();
+  hass.callWS = async (message) => {
+    hass.messages.push(message);
+    if (message.type === 'media_source/browse_media') return { children: [] };
+    const url = new window.URL(message.path, 'https://ha.example.test');
+    return { path: `${url.pathname}?authSig=signed` };
+  };
+  const card = makeCard(hass);
+  card._playRingtone = () => {};
+  ring(card, hass);
+  const sensor = hass.states['binary_sensor.front'];
+  sensor.attributes = { module_id: 'front', ringing: { session_id: 'call-1', ...ringing } };
+  card.hass = { ...hass, states: { ...hass.states, 'binary_sensor.front': { ...sensor } } };
+  await settle();
+  const photo = () => card.shadowRoot.querySelector('.ring-snapshot img');
+  return { photo, src: () => photo()?.getAttribute('src') };
+}
+const CLOUD_PHOTO = 'https://cloud.example.test/production/abc?sig=xyz';
+
+test('a stored photo comes from the camera of the entrance, and from the cloud if that fails', async () => {
+  const { photo, src } = await ringWithCloudPhoto({ snapshot_url: CLOUD_PHOTO, stored: true });
+  assert.equal(src(), '/api/camera_proxy/camera.front?authSig=signed');
+  photo().onerror();
+  assert.equal(src(), CLOUD_PHOTO);
+  photo().onerror();
+  assert.equal(photo(), null, 'no broken image, and no endless retries');
+});
+
+test('a photo that is not stored comes straight from the cloud, unsigned', async () => {
+  const { src } = await ringWithCloudPhoto({ snapshot_url: CLOUD_PHOTO, stored: false });
+  assert.equal(src(), CLOUD_PHOTO);
+});
